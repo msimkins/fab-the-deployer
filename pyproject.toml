@@ -1,0 +1,61 @@
+[project]
+name = "fab-the-deployer"
+version = "0.1.0"
+description = "Self-contained Fabric deployment tasks for Django 5+ on a VPS"
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "fabric>=3.2,<4",
+    "jinja2>=3.1,<4",
+    "pyyaml>=6.0,<7",
+]
+
+[project.scripts]
+fabinit = "deploy.bootstrap:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.7.0",
+    "pytest>=8.0,<9",
+    "ruff>=0.8,<1",
+]
+
+[tool.setuptools]
+packages = ["deploy"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+deploy = ["templates/*.j2", "templates/*.py", "templates/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "D", "ANN", "ARG", "PTH", "PL", "RUF"]
+ignore = [
+    # Config values and Fabric/invoke passthrough arguments are genuinely heterogeneous.
+    "ANN401",
+    # Fabric executes task functions through its own runner plumbing, where positional
+    # parameters are CLI options rather than a fixed public call signature.
+    "PLR0913",
+    "PLR0917",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ANN", "D", "ARG", "PLR2004"]
+"." = ["INP001"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"

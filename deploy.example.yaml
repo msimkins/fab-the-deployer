@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: BSD-3-Clause
+default_environment: production
+
+default:
+  app:
+    name: example
+    source: ../example
+    python: python3
+    settings: config.settings.production
+    wsgi: config.wsgi:application
+    domain: example.com
+    domains:
+      - example.com
+      - www.example.com
+      # Multiple names (SANs) are supported. Wildcard names require DNS-01:
+      # - "*.example.com"
+    allowed_hosts:
+      - example.com
+      - www.example.com
+    static_url: /static/
+    media_url: /media/
+    package_manager: auto
+    package_manager_path: null
+    include_dev_dependencies: false
+    extras: []
+    requirements: requirements.txt
+    manage_py: manage.py
+    collectstatic: true
+    collectstatic_clear: false
+    asset_commands: []
+    exclude:
+      - .vscode
+      - .idea
+      - .kilo
+      - "*.tar.gz"
+      - docs
+      - .docs-build
+    env:
+      DJANGO_DEBUG: "false"
+  paths:
+    base: apps/{app}
+  releases:
+    keep: 5
+  service:
+    name: example
+    bind: 127.0.0.1:8000
+    workers: 3
+    threads: 2
+    timeout: 60
+    graceful_timeout: 30
+    keepalive: 5
+    max_requests: 1000
+    max_requests_jitter: 100
+    log_level: info
+    restart_sec: 5
+    linger: true
+    gunicorn: "gunicorn>=22"
+  healthcheck:
+    enabled: true
+    path: /
+    host: null
+    port: null
+    attempts: 5
+    timeout: 5
+    delay: 2
+  web:
+    server: nginx
+    site_name: example
+    upstream: null
+    user: www-data
+    serve_static: true
+    client_max_body_size: 25m
+    proxy_timeout: 60
+    manage_service: true
+    ssl:
+      enabled: false
+      certificate: /etc/letsencrypt/live/example.com/fullchain.pem
+      certificate_key: /etc/letsencrypt/live/example.com/privkey.pem
+      redirect_http: true
+    maintenance:
+      title: We'll be back soon
+      message: The site is temporarily unavailable for maintenance. Please try again shortly.
+      root: apps/example/shared/maintenance
+      allow_ips:
+        - 203.0.113.10
+    nginx:
+      config_dir: /etc/nginx/sites-available
+      enabled_dir: /etc/nginx/sites-enabled
+      test_command: nginx -t
+      reload_command: systemctl reload nginx
+      filename: "{site}.conf"
+    apache:
+      config_dir: /etc/apache2/sites-available
+      enabled_dir: /etc/apache2/sites-enabled
+      test_command: apache2ctl configtest
+      reload_command: systemctl reload apache2
+      filename: "{site}.conf"
+      modules:
+        - proxy
+        - proxy_http
+        - headers
+  certificates:
+    certbot: certbot
+    # auto prefers the nginx plugin when nginx is the web server (or apache
+    # for Apache) if that certbot plugin is installed, uses dns for wildcard
+    # SANs, and otherwise falls back to webroot. Explicit examples:
+    #   authenticator: nginx
+    #   authenticator: apache
+    #   authenticator: webroot
+    #   authenticator: dns
+    authenticator: auto
+    email: admin@example.com
+    staging: false
+    webroot: /var/www/example/acme-challenge
+    cert_name: example.com
+    install_args: ""
+    # DNS-01 challenge settings (required for wildcard certificates).
+    dns:
+      plugin: cloudflare
+      credentials: /etc/letsencrypt/cloudflare.ini
+      propagation_seconds: 30
+      args: ""
+    renew_args: --non-interactive
+    use_sudo: true
+    reload_web: true
+  database:
+    alias: default
+    # connection:
+    #   engine: postgres
+    #   name: example
+    #   user: example
+    #   password: "${DB_PASSWORD}"
+    #   host: 127.0.0.1
+    #   port: 5432
+    backup_keep: 14
+    pg_dump: pg_dump
+    pg_restore: pg_restore
+    psql: psql
+    mysqldump: mysqldump
+    mysql: mysql
+  privileges:
+    allow_sudo: true
+    sudo_password_env: DEPLOY_SUDO_PASSWORD
+
+environments:
+  production:
+    hosts:
+      - host: 203.0.113.10
+        user: deploy
+        port: 22
+        identity: ~/.ssh/deploy_ed25519

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: BSD-3-Clause
+[Unit]
+Description=Django app {{ app_name }} ({{ environment }})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{ current_dir | systemd_escape }}
+EnvironmentFile={{ env_file | systemd_escape }}
+Environment=PYTHONUNBUFFERED=1
+Environment=VIRTUAL_ENV={{ venv | systemd_escape }}
+Environment=PATH={{ venv | systemd_escape }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+UnsetEnvironment=PYTHONHOME PYTHONPATH
+ExecStart={{ gunicorn | systemd_escape }} --config {{ gunicorn_conf | systemd_escape }} {{ wsgi_target | systemd_escape }}
+Restart=always
+RestartSec={{ restart_sec }}
+TimeoutStopSec={{ stop_timeout }}
+KillSignal=SIGQUIT
+SyslogIdentifier={{ service_name | systemd_escape }}
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
