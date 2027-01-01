@@ -1,6 +1,6 @@
 [project]
 name = "fab-the-deployer"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-contained Fabric deployment tasks for Django 5+ on a VPS"
 readme = "README.md"
 license = "BSD-3-Clause"
