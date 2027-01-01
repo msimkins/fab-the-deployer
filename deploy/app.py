@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import runtime
-from .archive import create_source_archive
+from .archive import create_source_archive, validate_tar_archive
 from .config import ConfigError
 from .db import database_config
 from .django import ensure_env, run_manage
@@ -33,6 +33,7 @@ from .remote import (
     require_current_release,
     require_file,
 )
+from .security import collect_security_findings, report_security_findings
 from .service import install_service, restart_service, service_is_active, unit_path
 from .tasking import deployment_task
 
@@ -139,8 +140,13 @@ def _resolve_source(ctx: Context, override: str) -> Path:
         raise DeployError(f"Local application source does not exist: {source}")
     if not source.is_dir() and not source.is_file():
         raise DeployError(f"Local application source is not a file or directory: {source}")
-    if source.is_file() and not tarfile.is_tarfile(source):
-        raise DeployError(f"Source archive is not a readable tar file: {source}")
+    if source.is_file():
+        if not tarfile.is_tarfile(source):
+            raise DeployError(f"Source archive is not a readable tar file: {source}")
+        try:
+            validate_tar_archive(source)
+        except (OSError, ValueError, tarfile.TarError) as exc:
+            raise DeployError(f"Source archive failed safety validation: {exc}") from exc
     return source
 
 
@@ -214,7 +220,8 @@ def _upload_and_extract(ctx: Context, archive: Path, name: str) -> str:
     c.run(f"rm -rf -- {quote(staging)} && mkdir -p {quote(staging)}", hide=True)
     try:
         result = c.run(
-            f"tar --no-same-owner -xf {quote(remote_archive)} -C {quote(staging)}",
+            f"tar --no-same-owner --no-same-permissions -xf {quote(remote_archive)} "
+            f"-C {quote(staging)}",
             hide=True,
             warn=True,
         )
@@ -396,6 +403,95 @@ def _active_release_name(ctx: Context) -> str | None:
     return posixpath.basename(result.stdout.strip())
 
 
+def _keep_count(ctx: Context, keep: str | None) -> int:
+    """Return the configured number of releases to keep.
+
+    Args:
+        ctx: Host context.
+        keep: Optional command-line override.
+
+    Returns:
+        The release retention count.
+    """
+    return int(keep if keep is not None else ctx.config.get("releases.keep", 5))
+
+
+def _print_deploy_plan(
+    ctx: Context,
+    source: Path,
+    archive: Path,
+    *,
+    migrate: bool,
+    keep: str | None,
+    check_health: bool,
+    requirements: bool,
+) -> None:
+    """Print what ``deploy --dry-run`` would do without contacting the server further.
+
+    Args:
+        ctx: Host context.
+        source: Resolved local source path.
+        archive: Built local archive path.
+        migrate: Whether migrations would run.
+        keep: Release retention override.
+        check_health: Whether health checks would run.
+        requirements: Whether dependencies would be installed.
+    """
+    keep_count = _keep_count(ctx, keep)
+    print("Deploy dry run (no remote changes made):")
+    print(f"  Host:                 {ctx.connection.host}")
+    print(f"  Environment:          {ctx.config.environment}")
+    print(f"  Base directory:       {ctx.paths.base}")
+    print(f"  Current release:      {current_release(ctx) or 'none'}")
+    print(f"  Source:               {source}")
+    print(f"  Archive size:         {archive.stat().st_size // 1024} KiB")
+    print(f"  Dependency manager:   {ctx.config.get('app.package_manager', 'auto')}")
+    print(f"  Install requirements: {'yes' if requirements else 'no'}")
+    print(f"  Migrate:              {'yes' if migrate else 'no'}")
+    collectstatic = bool(ctx.config.get("app.collectstatic", True))
+    print(f"  Collectstatic:        {'yes' if collectstatic else 'no'}")
+    print(f"  Keep releases:        {keep_count}")
+    print(f"  Health check:         {'yes' if check_health else 'no'}")
+    env_state = "exists" if remote_exists(ctx, ctx.paths.env_file) else "missing"
+    print(f"  Environment file:     {env_state}")
+
+
+def _run_deploy_dry_run(
+    ctx: Context,
+    source: str,
+    *,
+    migrate: bool,
+    keep: str | None,
+    check_health: bool,
+    requirements: bool,
+) -> None:
+    """Build the release archive locally and print the deploy plan.
+
+    Args:
+        ctx: Host context.
+        source: ``--source`` override, if any.
+        migrate: Whether migrations would run.
+        keep: Release retention override.
+        check_health: Whether health checks would run.
+        requirements: Whether dependencies would be installed.
+    """
+    source_path = _resolve_source(ctx, source)
+    archive, cleanup = _build_local_archive(ctx, source_path)
+    try:
+        _print_deploy_plan(
+            ctx,
+            source_path,
+            archive,
+            migrate=migrate,
+            keep=keep,
+            check_health=check_health,
+            requirements=requirements,
+        )
+    finally:
+        if cleanup is not None:
+            cleanup.unlink(missing_ok=True)
+
+
 @deployment_task
 def deploy(
     c: Context,
@@ -404,9 +500,20 @@ def deploy(
     keep: str | None = None,
     check_health: bool = True,
     requirements: bool = True,
+    dry_run: bool = False,
 ) -> None:
     """Upload a release, install dependencies, migrate, activate, and restart the app."""
     ctx = load_context(c)
+    if dry_run:
+        _run_deploy_dry_run(
+            ctx,
+            source,
+            migrate=migrate,
+            keep=keep,
+            check_health=check_health,
+            requirements=requirements,
+        )
+        return
     ensure_layout(ctx)
     ensure_env(ctx)
 
@@ -444,8 +551,7 @@ def deploy(
         if check_health:
             healthcheck(ctx, required=True)
 
-        keep_count = int(keep if keep is not None else ctx.config.get("releases.keep", 5))
-        _prune_releases(ctx, keep_count)
+        _prune_releases(ctx, _keep_count(ctx, keep))
         print(f"Deployment complete: {release}")
     except Exception:
         if activated:
@@ -538,7 +644,7 @@ def rollback(c: Context, release: str = "") -> None:
 
 
 @deployment_task
-def doctor(c: Context) -> None:
+def doctor(c: Context, security: bool = False) -> None:
     """Check the host, Python, layout, service, and database client prerequisites."""
     ctx = load_context(c)
     print(f"Host:        {ctx.connection.host}")
@@ -584,6 +690,10 @@ def doctor(c: Context) -> None:
             print(f"Database:    could not inspect ({exc})")
     print("Privileges:  deployment, manage.py, database, and service tasks use no sudo.")
     print("             sudo is used only to install/test/reload web server configs.")
+    if security:
+        print("")
+        print("Security audit:")
+        report_security_findings(collect_security_findings(ctx))
 
 
 @deployment_task

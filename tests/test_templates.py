@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: BSD-3-Clause
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from deploy import web
+from deploy.config import ConfigError, DeployConfig
 from deploy.templates import render_template
 
 COMMON = {
@@ -180,3 +187,122 @@ def test_maintenance_page_template() -> None:
     assert "<title>Back soon - example</title>" in rendered
     assert "<h1>Back soon</h1>" in rendered
     assert "Service is being upgraded." in rendered
+
+
+def test_nginx_security_headers() -> None:
+    context = dict(COMMON)
+    context["security_headers"] = [
+        {"name": "X-Content-Type-Options", "value": "nosniff"},
+        {"name": "Strict-Transport-Security", "value": "max-age=31536000"},
+    ]
+    rendered = render_template("nginx.conf.j2", **context)
+    assert 'add_header X-Content-Type-Options "nosniff" always;' in rendered
+    assert 'add_header Strict-Transport-Security "max-age=31536000" always;' in rendered
+
+
+def test_apache_security_headers() -> None:
+    context = dict(COMMON)
+    context["security_headers"] = [{"name": "X-Content-Type-Options", "value": "nosniff"}]
+    rendered = render_template("apache.conf.j2", **context)
+    assert 'Header always set X-Content-Type-Options "nosniff"' in rendered
+
+
+def test_security_headers_config_defaults_and_overrides(tmp_path: Path) -> None:
+    def ctx(data: dict) -> SimpleNamespace:
+        return SimpleNamespace(
+            config=DeployConfig(data=data, environment="production", path=tmp_path / "deploy.yaml")
+        )
+
+    headers = {item["name"]: item["value"] for item in web._security_headers(ctx({}), False)}
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert "Strict-Transport-Security" not in headers
+
+    tls = {item["name"]: item["value"] for item in web._security_headers(ctx({}), True)}
+    assert "Strict-Transport-Security" in tls
+
+    overridden = {
+        item["name"]: item["value"]
+        for item in web._security_headers(
+            ctx(
+                {
+                    "web": {
+                        "security_headers": {
+                            "X-Frame-Options": "DENY",
+                            "Referrer-Policy": None,
+                            "X-Custom": "value",
+                        }
+                    }
+                }
+            ),
+            False,
+        )
+    }
+    assert overridden["X-Frame-Options"] == "DENY"
+    assert "Referrer-Policy" not in overridden
+    assert overridden["X-Custom"] == "value"
+
+    assert web._security_headers(ctx({"web": {"security_headers": False}}), True) == []
+
+    with pytest.raises(ConfigError, match="header name"):
+        web._security_headers(ctx({"web": {"security_headers": {"Bad Name": "x"}}}), False)
+    with pytest.raises(ConfigError, match="Invalid character"):
+        web._security_headers(ctx({"web": {"security_headers": {"X-Test": 'bad"value'}}}), False)
+
+
+def test_systemd_unit_includes_hardening() -> None:
+    rendered = render_template(
+        "systemd-user.service.j2",
+        app_name="example",
+        environment="production",
+        service_name="example",
+        current_dir="/home/deploy/apps/example/current",
+        env_file="/home/deploy/apps/example/shared/.env",
+        venv="/home/deploy/apps/example/venv",
+        gunicorn="/home/deploy/apps/example/venv/bin/gunicorn",
+        gunicorn_conf="/home/deploy/apps/example/shared/gunicorn.conf.py",
+        wsgi_target="config.wsgi:application",
+        restart_sec=5,
+        stop_timeout=40,
+    )
+    for directive in (
+        "PrivateDevices=true",
+        "ProtectKernelTunables=true",
+        "ProtectKernelModules=true",
+        "ProtectControlGroups=true",
+        "ProtectClock=true",
+        "ProtectHostname=true",
+        "LockPersonality=true",
+        "RestrictRealtime=true",
+        "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+    ):
+        assert directive in rendered
+
+
+def test_tls_templates_include_session_and_cipher_settings() -> None:
+    context = dict(COMMON)
+    context["ssl"] = {
+        **COMMON["ssl"],
+        "enabled": True,
+        "ciphers": "ECDHE-RSA-AES128-GCM-SHA256",
+        "session_tickets": False,
+    }
+    nginx = render_template("nginx.conf.j2", **context)
+    assert "ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256;" in nginx
+    assert "ssl_session_cache shared:SSL:10m;" in nginx
+    assert "ssl_session_tickets off;" in nginx
+    assert "client_body_timeout 60s;" in nginx
+    assert "limit_req_zone" in render_template(
+        "nginx.conf.j2",
+        **{
+            **context,
+            "rate_limit": {
+                "zone": "example_limit",
+                "size": "10m",
+                "rate": "10r/s",
+                "burst": 20,
+            },
+        },
+    )
+    apache = render_template("apache.conf.j2", **context)
+    assert "SSLCipherSuite ECDHE-RSA-AES128-GCM-SHA256" in apache
+    assert "SSLSessionTickets off" in apache

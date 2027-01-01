@@ -154,9 +154,33 @@ def _normalize_host(entry: Any) -> str | dict[str, Any]:
         identity = host.pop("identity")
         connect_kwargs = host.setdefault("connect_kwargs", {})
         connect_kwargs.setdefault("key_filename", str(Path(str(identity)).expanduser()))
+    strict = host.pop("strict_host_keys", None)
+    if strict is not None and not isinstance(strict, bool):
+        raise ConfigError(f"Host 'strict_host_keys' must be true or false: {entry!r}")
     if not host.get("host"):
         raise ConfigError(f"Host mapping is missing 'host': {entry!r}")
     return host
+
+
+def _hostname_from_entry(entry: Any) -> str:
+    """Extract the hostname from a Fabric host string or mapping.
+
+    Args:
+        entry: Host string or normalized host mapping.
+
+    Returns:
+        The hostname without user or port components.
+    """
+    text = str(entry.get("host", "")) if isinstance(entry, dict) else str(entry)
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    if "@" in text:
+        text = text.rsplit("@", 1)[1]
+    if text.startswith("["):
+        return text[1:].split("]", 1)[0]
+    if text.count(":") == 1:
+        return text.split(":", 1)[0]
+    return text
 
 
 @dataclass(frozen=True)
@@ -206,6 +230,28 @@ class DeployConfig:
                 "'app.name' must contain only letters, numbers, dots, underscores, and dashes."
             )
         return name
+
+    def strict_host_keys_for(self, connection: Any) -> bool:
+        """Return whether SSH host keys must be verified for a connection.
+
+        Uses ``security.strict_host_keys`` (default ``true``) and allows a per-host
+        ``strict_host_keys`` override in the matching ``hosts`` entry.
+
+        Args:
+            connection: Active Fabric connection.
+
+        Returns:
+            ``True`` when unknown or changed host keys should be rejected.
+        """
+        default = bool(self.get("security.strict_host_keys", True))
+        target = getattr(connection, "host", None)
+        for entry in self.data.get("hosts") or []:
+            if _hostname_from_entry(entry) != target:
+                continue
+            if isinstance(entry, dict) and "strict_host_keys" in entry:
+                return bool(entry["strict_host_keys"])
+            return default
+        return default
 
     def get(self, dotted: str, default: Any = _MISSING) -> Any:
         """Look up a nested value using a dotted key.

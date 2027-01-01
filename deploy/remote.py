@@ -12,6 +12,7 @@ from typing import Any
 
 from fabric import Connection
 from fabric.runners import Result
+from paramiko.client import AutoAddPolicy, RejectPolicy
 
 from .config import DeployConfig, load_config
 from .errors import DeployError
@@ -245,6 +246,22 @@ class Context:
     paths: Paths
 
 
+def configure_host_key_policy(connection: Connection, config: DeployConfig) -> None:
+    """Apply strict or permissive SSH host-key verification before connecting.
+
+    Args:
+        connection: Fabric connection that has not necessarily opened yet.
+        config: Loaded deployment configuration.
+    """
+    client = getattr(connection, "client", None)
+    if client is None:
+        return
+    if config.strict_host_keys_for(connection):
+        client.set_missing_host_key_policy(RejectPolicy())
+    else:
+        client.set_missing_host_key_policy(AutoAddPolicy())
+
+
 def load_context(connection: Any) -> Context:
     """Build a task context from the Fabric connection argument.
 
@@ -256,6 +273,7 @@ def load_context(connection: Any) -> Context:
     """
     connection = require_connection(connection)
     config = load_config()
+    configure_host_key_policy(connection, config)
     paths = Paths.from_connection(connection, config)
     return Context(connection=connection, config=config, paths=paths)
 
@@ -490,7 +508,11 @@ def write_remote_file(
 
 
 def write_private_file(ctx: Context, content: str, destination: str) -> None:
-    """Create a mode-0600 file without exposing its content in a command line.
+    """Atomically create a mode-0600 file without following destination symlinks.
+
+    The content is streamed to a private temporary file in the destination directory
+    and moved into place with ``os.replace`` so an existing symlink is replaced rather
+    than followed and an interrupted write cannot truncate the live file.
 
     Args:
         ctx: Host context.
@@ -501,12 +523,41 @@ def write_private_file(ctx: Context, content: str, destination: str) -> None:
     directory = posixpath.dirname(destination)
     if not remote_is_dir(ctx, directory):
         raise DeployError(f"Remote directory does not exist: {directory}")
-    c.run(
-        f"umask 077; cat > {quote(destination)}",
+    script = (
+        "import os, sys, tempfile\n"
+        "destination = sys.argv[1]\n"
+        "directory = os.path.dirname(destination) or '.'\n"
+        "data = sys.stdin.buffer.read()\n"
+        "fd, temp = tempfile.mkstemp("
+        "prefix='.' + os.path.basename(destination) + '.', dir=directory)\n"
+        "try:\n"
+        "    os.fchmod(fd, 0o600)\n"
+        "    with os.fdopen(fd, 'wb') as output:\n"
+        "        fd = -1\n"
+        "        output.write(data)\n"
+        "        output.flush()\n"
+        "        os.fsync(output.fileno())\n"
+        "    os.replace(temp, destination)\n"
+        "except BaseException:\n"
+        "    if fd >= 0:\n"
+        "        os.close(fd)\n"
+        "    try:\n"
+        "        os.unlink(temp)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    raise\n"
+    )
+    python = str(ctx.config.get("app.python", "python3"))
+    result = c.run(
+        f"{quote(python)} -c {quote(script)} {quote(destination)}",
         in_stream=io.StringIO(content),
         hide=True,
+        warn=True,
     )
-    c.run(f"chmod 600 {quote(destination)}", hide=True)
+    if result.failed:
+        raise DeployError(
+            f"Could not write private file {destination}:\n{format_result_error(result)}"
+        )
 
 
 def link_remote(ctx: Context, target: str, link: str) -> None:

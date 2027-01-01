@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import posixpath
 import tarfile
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
@@ -42,8 +43,20 @@ DEFAULT_EXCLUDES = (
     "*.egg-info",
     ".env",
     ".env.*",
+    ".envrc",
+    ".secrets",
+    ".aws",
+    ".ssh",
     "deploy.local.yaml",
     "deploy.local.yml",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "id_rsa*",
+    "id_ed25519*",
+    "secrets.*",
     "media",
     "staticfiles",
     "backups",
@@ -164,3 +177,31 @@ def create_source_archive(
                     filter=_tar_filter(patterns),
                 )
     return destination
+
+
+def validate_tar_archive(archive_path: Path) -> None:
+    """Reject archive members that could escape the extraction directory or create devices.
+
+    Args:
+        archive_path: Tar archive to inspect.
+
+    Raises:
+        ValueError: If the archive contains unsafe paths, links, or special files.
+    """
+    with tarfile.open(archive_path) as archive:
+        for member in archive.getmembers():
+            relative = PurePosixPath(member.name)
+            if member.name.startswith("/") or ".." in relative.parts:
+                raise ValueError(f"Archive member has an unsafe path: {member.name!r}")
+            if member.ischr() or member.isblk() or member.isfifo():
+                raise ValueError(f"Archive member is a special file: {member.name!r}")
+            if member.issym():
+                joined = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(member.name), member.linkname)
+                )
+                if member.linkname.startswith("/") or joined == ".." or joined.startswith("../"):
+                    raise ValueError(f"Archive symlink escapes the project root: {member.name!r}")
+            if member.islnk():
+                joined = posixpath.normpath(member.linkname)
+                if member.linkname.startswith("/") or joined == ".." or joined.startswith("../"):
+                    raise ValueError(f"Archive hard link escapes the project root: {member.name!r}")

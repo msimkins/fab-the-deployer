@@ -55,6 +55,18 @@ files, installs the systemd user unit, restarts the app, and health checks it. R
 
 `setup` is optional; it only prepares the directory layout and `.env`.
 
+After editing `deploy.yaml`, re-render the remote configuration without uploading a new
+release:
+
+```bash
+uv run fab config-check                 # validate config locally
+uv run fab config-show                  # merged config with secrets masked
+uv run fab config-diff                  # diff installed remote files vs rendered config
+uv run fab config-update                # update gunicorn/systemd config
+uv run fab config-update --env          # also regenerate shared/.env (keeps secret key)
+uv run fab config-update --web          # also re-render nginx/apache config
+```
+
 The `fabinit` command creates `fabfile.py` and `deploy.yaml` from templates bundled with the
 installed package. Existing files are preserved; use `uv run fabinit --force` to replace
 them. `uv sync` installs both `fabinit` and Fabric's `fab` command into the project venv.
@@ -230,10 +242,23 @@ Important keys:
 | `privileges.sudo_password_env` | `DEPLOY_SUDO_PASSWORD` | Local env var supplying a sudo password |
 
 The complete annotated key list, including every nginx/Apache path and database client
-override, is in `deploy.example.yaml`.
+override, is in `deploy.example.yaml`. A comprehensive, user-friendly reference for every
+option lives in [`docs/configuration.md`](docs/configuration.md).
 
-See `deploy.example.yaml` for the complete set of web server, nginx/apache, SSL, database,
-and health check options.
+`deploy.example.yaml` (and the `deploy.yaml` created by `fabinit`) ships with a complete
+production configuration and a commented-out `staging` environment overlay you can copy
+into `environments`. New installs therefore get sensible, production-ready defaults;
+overriding only `hosts`, `app.domain`, and `paths.base` is enough for most apps.
+
+`web.security_headers` adds safe response headers (`X-Content-Type-Options`,
+`X-Frame-Options`, `Referrer-Policy`, and HSTS when TLS is enabled) by default. Override
+or remove individual headers in `deploy.yaml`, or set `web.security_headers: false`.
+
+SSH host-key verification is enabled by default (`security.strict_host_keys: true`):
+unknown or changed server keys are rejected against `~/.ssh/known_hosts`. Add the host
+key first (for example with `ssh-keyscan` reviewed against a trusted channel), or set
+`strict_host_keys: false` globally or on a specific host entry. Keep `service.bind` on
+loopback so gunicorn is only reachable through the web server.
 
 ### Django settings
 
@@ -334,7 +359,21 @@ uv run fab releases-prune --keep 3
 uv run fab rollback
 uv run fab rollback --release 20261025-120000
 uv run fab doctor
+uv run fab doctor --security
 uv run fab info
+uv run fab deploy --dry-run
+uv run fab config-check
+uv run fab config-show
+uv run fab config-diff
+uv run fab config-update
+uv run fab config-update --env
+uv run fab config-update --web
+uv run fab env-rotate-secret
+uv run fab security-audit
+uv run fab certificate-check
+uv run fab logs-prune --days 14
+uv run fab releases-size
+uv run fab disk-check --warn-percent 85 --min-free-mb 512
 ```
 
 The release is uploaded as a compressed archive with development artifacts excluded by
@@ -347,6 +386,41 @@ with `app.exclude` in `deploy.yaml`. The active release is switched with an atom
 Health checks request `http://127.0.0.1:<port>/` from the server with the configured
 `Host` header and accept status codes below 500. Configure `healthcheck.path`,
 `healthcheck.host`, `healthcheck.attempts`, and `healthcheck.timeout` as needed.
+
+### Configuration tasks
+
+`config-check` validates `deploy.yaml` locally (YAML, selected environment, required
+keys, domains, maintenance IPs, TLS settings, upstream address, and security header
+settings) without contacting a server. `config-show` prints the merged configuration for
+the active environment with secret-looking values and all `app.env` values masked as
+`***`; pass `--unmask` to show actual `app.env` values.
+
+`config-diff` compares the installed remote `.env` (secret values masked), gunicorn
+config, systemd unit, and nginx/Apache site config against what the current `deploy.yaml`
+would render, without changing anything.
+
+`config-update` re-renders remote files from the current `deploy.yaml` without building
+or uploading a release:
+
+```bash
+uv run fab config-update --dry-run       # print planned actions only
+uv run fab config-update                 # update gunicorn.conf.py + systemd user unit
+uv run fab config-update --env           # regenerate shared/.env, preserving DJANGO_SECRET_KEY
+uv run fab config-update --force-env     # rotate DJANGO_SECRET_KEY and regenerate shared/.env
+uv run fab config-update --web           # re-render nginx/apache config (needs active release)
+uv run fab config-update --restart       # restart the service after updating its unit
+```
+
+Existing environment files are preserved unless `--env` or `--force-env` is passed.
+`--env` writes a mode-`0600` backup next to `.env` and keeps the existing secret key;
+`--force-env` keeps the existing `env-init --force` behavior of generating a new secret
+key. `--web` reads `STATIC_ROOT`/`MEDIA_ROOT` from Django in the active release.
+`env-rotate-secret` rotates `DJANGO_SECRET_KEY` with a backup and restarts the service
+(`--no-restart` to skip), warning that existing sessions are invalidated.
+
+`deploy --dry-run` builds the local release archive and prints the deploy plan (host,
+base directory, archive size, dependency manager, migration/static steps, retention, and
+whether `.env` exists) without uploading or changing anything.
 
 ### manage.py tasks
 
@@ -461,7 +535,9 @@ uv run fab certificate-status
 `certificate-renew` runs `certbot renew` through sudo, then tests and reloads the
 configured nginx/apache server on success. Use `--no-reload` to skip the reload. A dry run
 never reloads the web server. `certificate-status` shows `certbot certificates` and the
-state of `certbot.timer`.
+state of `certbot.timer`. `certificate-check` prints the configured certificate's subject,
+issuer, and expiry, fails if it is expired, and warns when it expires within 30 days
+(`--warn-days`).
 
 Configuration:
 
@@ -546,6 +622,23 @@ explicit configuration error. The generated web-server config is installed with 
 the maintenance page and directory use private permissions, with ACLs granting only the
 configured web-server user access to the page and its path.
 
+### Security audit and housekeeping
+
+```bash
+uv run fab security-audit
+uv run fab doctor --security
+uv run fab logs-prune --days 14
+uv run fab releases-size
+uv run fab disk-check --warn-percent 85 --min-free-mb 512
+```
+
+`security-audit` (also available as `doctor --security`) checks `shared/.env` mode and
+debug mode, backup directory/file permissions, loopback binding, TLS and certificate
+expiry, security headers/HSTS, SSH host-key verification, and systemd unit hardening. It
+raises a non-zero failure when a `FAIL` finding is present. `logs-prune` removes rotated
+gunicorn log files older than `--days`; `releases-size` reports per-release, backup, and
+log disk usage; `disk-check` fails when usage or free space crosses its thresholds.
+
 ### Static and media permissions
 
 If `~/apps/...` is under a home directory with mode `750`, nginx/apache cannot traverse it
@@ -600,7 +693,9 @@ uv run fab db-info
 uv run fab db-backup
 uv run fab db-backup --label before-upgrade
 uv run fab db-backup --database default --keep 7
+uv run fab db-backup --no-verify
 uv run fab db-backups
+uv run fab db-verify --latest
 uv run fab db-download --name example_20261025-131500.dump
 uv run fab db-upload --local ./backups/example_20261025-131500.dump
 uv run fab db-query --sql "select count(*) from auth_user;"
@@ -612,11 +707,19 @@ Restore is destructive and requires `--confirm`. By default it creates a pre-res
 backup, stops the systemd user service, restores, restarts the service, and health checks:
 
 ```bash
+uv run fab db-restore --latest --dry-run
 uv run fab db-restore --latest --confirm
 uv run fab db-restore --name example_20261025-131500.dump --confirm
 uv run fab db-restore --name backup.sql.gz --confirm --no-safety --no-stop-service
 uv run fab db-restore --latest --confirm --database reports
 ```
+
+Downloaded backups are created with mode `0600` locally.
+
+New backups are verified automatically (`pg_restore --list`, `gzip -t`, or SQLite
+`PRAGMA integrity_check`) before old backups are pruned; use `--no-verify` to skip.
+`db-verify` validates an existing backup, and `db-restore --dry-run` prints the restore
+plan and runs backup verification without changing anything or requiring `--confirm`.
 
 PostgreSQL backups are restored with `pg_restore --clean --if-exists`; plain `.sql` and
 `.sql.gz` files are also accepted. SQLite restores run `PRAGMA integrity_check` before
@@ -641,7 +744,12 @@ uv run fab service-logs --follow
 
 The unit is installed at `~/.config/systemd/user/<service.name>.service` with a
 `gunicorn.conf.py` in `shared/`. Logs go to `shared/logs/` and the systemd journal.
-`service-install` enables lingering when possible so the user service starts at boot.
+`service-install` enables lingering when possible so the user service starts at boot. The
+unit applies `NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, kernel/clock/hostname
+protection, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, and related hardening.
+
+`security.strict_host_keys` defaults to `true`, so SSH host keys must match
+`~/.ssh/known_hosts`. Set it to `false` globally or on a host entry to opt out.
 
 If the SSH session cannot reach the user manager, `service-install` tries
 `loginctl enable-linger` and, only when necessary and permitted, starts

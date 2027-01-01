@@ -492,7 +492,82 @@ def _create_sqlite_backup(ctx: Context, database: dict[str, Any], destination: s
         raise DeployError(f"Could not compress SQLite backup:\n{format_result_error(result)}")
 
 
-def _perform_backup(ctx: Context, alias: str, label: str = "", keep: int | None = None) -> str:
+def _verify_backup(ctx: Context, source: str, backend: str) -> None:
+    """Verify that a backup file is non-empty and structurally readable.
+
+    PostgreSQL custom dumps are listed with ``pg_restore --list``, gzip-compressed
+    backups are tested with ``gzip -t``, and SQLite backups run ``PRAGMA integrity_check``.
+
+    Args:
+        ctx: Host context.
+        source: Remote backup path.
+        backend: ``postgres``, ``mysql``, or ``sqlite``.
+
+    Raises:
+        DeployError: If the backup is missing, empty, or fails verification.
+    """
+    nonempty = ctx.connection.run(f"test -s {quote(source)}", hide=True, warn=True)
+    if nonempty.failed:
+        raise DeployError(f"Backup file is missing or empty: {source}")
+    if backend == "postgres" and source.endswith(".dump"):
+        pg_restore = _require_binary(ctx, "pg_restore", "pg_restore")
+        result = ctx.connection.run(
+            f"{quote(pg_restore)} --list {quote(source)} > /dev/null",
+            hide=True,
+            warn=True,
+        )
+        if result.failed:
+            raise DeployError(
+                f"pg_restore could not read backup {source}:\n{format_result_error(result)}"
+            )
+        return
+    if backend == "sqlite":
+        temporary: str | None = None
+        sqlite_file = source
+        try:
+            if source.endswith(".gz"):
+                temporary = posixpath.join(ctx.paths.tmp, f".verify-{_timestamp()}.sqlite3")
+                _gunzip_to(ctx, source, temporary)
+                sqlite_file = temporary
+            python = str(ctx.config.get("app.python", "python3"))
+            script = (
+                "import sqlite3, sys\n"
+                "connection = sqlite3.connect(sys.argv[1])\n"
+                "result = connection.execute('PRAGMA integrity_check').fetchone()[0]\n"
+                "connection.close()\n"
+                "print(result)\n"
+                "raise SystemExit(0 if result == 'ok' else 1)\n"
+            )
+            check = ctx.connection.run(
+                f"{quote(python)} -c {quote(script)} {quote(sqlite_file)}",
+                hide=True,
+                warn=True,
+            )
+            if check.failed or check.stdout.strip() != "ok":
+                raise DeployError(
+                    "SQLite backup failed an integrity check: "
+                    f"{check.stdout.strip() or format_result_error(check)}"
+                )
+        finally:
+            if temporary:
+                remove_remote(ctx, temporary)
+        return
+    if source.endswith(".gz"):
+        result = ctx.connection.run(f"gzip -t {quote(source)}", hide=True, warn=True)
+        if result.failed:
+            raise DeployError(
+                f"gzip could not read backup {source}:\n{format_result_error(result)}"
+            )
+
+
+def _perform_backup(
+    ctx: Context,
+    alias: str,
+    label: str = "",
+    keep: int | None = None,
+    *,
+    verify: bool = True,
+) -> str:
     """Run a backup for a database alias and prune older backups.
 
     Args:
@@ -500,6 +575,7 @@ def _perform_backup(ctx: Context, alias: str, label: str = "", keep: int | None 
         alias: Django database alias.
         label: Optional label included in the file name.
         keep: Number of backups to retain; negative values disable pruning.
+        verify: Verify the new backup before pruning old ones.
 
     Returns:
         The remote backup path.
@@ -529,6 +605,10 @@ def _perform_backup(ctx: Context, alias: str, label: str = "", keep: int | None 
             ctx.connection.run(f"rm -f {quote(pgpass)}", hide=True, warn=True)
         if mysql_defaults:
             ctx.connection.run(f"rm -f {quote(mysql_defaults)}", hide=True, warn=True)
+
+    if verify:
+        _verify_backup(ctx, destination, backend)
+        print(f"Verified backup {destination}")
 
     keep_count = int(keep if keep is not None else ctx.config.get("database.backup_keep", 14))
     if keep_count >= 0:
@@ -735,10 +815,16 @@ def _service_cleanup(ctx: Context, was_active: bool, pgpass: str | None, mysql: 
 
 
 @deployment_task
-def db_backup(c: Context, label: str = "", keep: str | None = None, database: str = "") -> None:
+def db_backup(
+    c: Context,
+    label: str = "",
+    keep: str | None = None,
+    database: str = "",
+    verify: bool = True,
+) -> None:
     """Create a compressed PostgreSQL/MySQL/SQLite backup under shared/backups."""
     ctx = load_context(c)
-    path = _perform_backup(ctx, database, label=label, keep=keep)
+    path = _perform_backup(ctx, database, label=label, keep=keep, verify=verify)
     print(f"Backup complete: {path}")
 
 
@@ -779,6 +865,7 @@ def db_download(c: Context, name: str, local: str = "") -> None:
     destination = destination.resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
     ctx.connection.get(remote=remote_path, local=str(destination))
+    destination.chmod(0o600)
     print(f"Downloaded {remote_path} -> {destination}")
 
 
@@ -796,6 +883,78 @@ def db_upload(c: Context, local: str) -> None:
     print(f"Uploaded {source} -> {remote_path}")
 
 
+def _resolve_restore_source(
+    ctx: Context, name: str, latest: bool, database: str
+) -> tuple[dict[str, Any], str, str]:
+    """Resolve a backup file and its database backend for verification or restore.
+
+    Args:
+        ctx: Host context.
+        name: Backup file name or absolute path.
+        latest: Select the newest backup for the database instead of ``name``.
+        database: Django database alias override.
+
+    Returns:
+        A ``(database_settings, backend, source)`` tuple.
+    """
+    db_settings, _ = database_config(ctx, database)
+    backend = _backend(db_settings)
+    if latest:
+        prefix = f"{_database_label(db_settings)}_"
+        matching = [item for item in _backup_files(ctx) if item.startswith(prefix)]
+        if not matching:
+            raise DeployError(f"No backups are available for database {db_settings.get('NAME')}.")
+        name = matching[0]
+    if not name:
+        raise DeployError("Pass a backup name or --latest.")
+    source = _backup_path(ctx, _resolve_backup_name(name))
+    require_file(ctx, source, "See `db-backups` or upload a backup with `db-upload`.")
+    return db_settings, backend, source
+
+
+@deployment_task
+def db_verify(
+    c: Context,
+    name: str = "",
+    latest: bool = False,
+    database: str = "",
+) -> None:
+    """Verify a backup file without restoring it."""
+    ctx = load_context(c)
+    ensure_layout(ctx)
+    _, backend, source = _resolve_restore_source(ctx, name, latest, database)
+    _verify_backup(ctx, source, backend)
+    print(f"Backup OK: {source}")
+
+
+def _report_restore_dry_run(
+    ctx: Context,
+    source: str,
+    backend: str,
+    database_settings: dict[str, Any],
+    *,
+    safety: bool,
+    stop_service: bool,
+) -> None:
+    """Print a restore plan and verify the backup without changing anything.
+
+    Args:
+        ctx: Host context.
+        source: Remote backup path.
+        backend: Database backend.
+        database_settings: Django-style database settings.
+        safety: Whether a safety backup would be created.
+        stop_service: Whether the service would be stopped.
+    """
+    print(
+        f"Dry run: would restore {backend} database {database_settings.get('NAME')} from {source}."
+    )
+    print(f"Safety backup: {'yes' if safety else 'no'}")
+    print(f"Stop service during restore: {'yes' if stop_service else 'no'}")
+    _verify_backup(ctx, source, backend)
+    print("Backup verification passed; nothing was changed.")
+
+
 @deployment_task
 def db_restore(
     c: Context,
@@ -805,29 +964,22 @@ def db_restore(
     safety: bool = True,
     stop_service: bool = True,
     database: str = "",
+    dry_run: bool = False,
 ) -> None:
     """Restore a backup; requires --confirm. Creates a pre-restore safety backup."""
     ctx = load_context(c)
     ensure_layout(ctx)
+    db_settings, backend, source = _resolve_restore_source(ctx, name, latest, database)
+    if dry_run:
+        _report_restore_dry_run(
+            ctx, source, backend, db_settings, safety=safety, stop_service=stop_service
+        )
+        return
     if not confirm:
         raise DeployError(
             "Database restore is destructive and requires --confirm. A safety backup is "
             "created first unless --no-safety is passed."
         )
-    db_settings, _ = database_config(ctx, database)
-    backend = _backend(db_settings)
-    names = _backup_files(ctx)
-    if latest:
-        prefix = f"{_database_label(db_settings)}_"
-        matching = [name for name in names if name.startswith(prefix)]
-        if not matching:
-            raise DeployError(f"No backups are available for database {db_settings.get('NAME')}.")
-        name = matching[0]
-    if not name:
-        raise DeployError("Pass a backup name or --latest.")
-    filename = _resolve_backup_name(name)
-    source = _backup_path(ctx, filename)
-    require_file(ctx, source, "See `db-backups` or upload a backup with `db-upload`.")
 
     if safety:
         print("Creating a pre-restore safety backup.")

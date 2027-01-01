@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from deploy.errors import DeployError
-from deploy.remote import write_remote_file
+from deploy.remote import write_private_file, write_remote_file
 
 
 class FakeConnection:
@@ -144,3 +144,32 @@ def test_sudo_file_write_can_be_disabled(tmp_path: Path) -> None:
         )
 
     assert connection.sudo_command == ""
+
+
+def test_write_private_file_uses_atomic_replace(tmp_path: Path) -> None:
+    class Connection:
+        def __init__(self) -> None:
+            self.commands: list[str] = []
+            self.stream = ""
+
+        def run(self, command: str, **kwargs: object) -> SimpleNamespace:
+            self.commands.append(command)
+            if command.startswith("test -d "):
+                return SimpleNamespace(ok=True, failed=False, stdout="")
+            self.stream = kwargs["in_stream"].read()
+            return SimpleNamespace(ok=True, failed=False, stdout="")
+
+    connection = Connection()
+    ctx = SimpleNamespace(
+        connection=connection,
+        config=SimpleNamespace(get=lambda key, default=None: default),
+    )
+
+    write_private_file(ctx, "SECRET=1\n", "/home/deploy/apps/example/shared/.env")
+
+    command = connection.commands[-1]
+    assert "os.replace(temp, destination)" in command
+    assert "os.fchmod(fd, 0o600)" in command
+    assert "os.O_NOFOLLOW" not in command
+    assert "/home/deploy/apps/example/shared/.env" in command
+    assert connection.stream == "SECRET=1\n"

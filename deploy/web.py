@@ -32,6 +32,23 @@ from .tasking import deployment_task
 from .templates import render_template
 
 DOMAIN_RE = re.compile(r"^[A-Za-z0-9*_.-]+$")
+HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
+UPSTREAM_RE = re.compile(r"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):([0-9]{1,5})$")
+BODY_SIZE_RE = re.compile(r"^[0-9]+[kKmMgG]?$")
+RATE_RE = re.compile(r"^[1-9][0-9]*r/[sm]$")
+ZONE_SIZE_RE = re.compile(r"^[0-9]+[kKmMgG]?$")
+CONTROL_CHAR_LIMIT = 0x20
+FORBIDDEN_TEMPLATE_CHARS = set(";{}\\\"'`#$&|<>") | {"\n", "\r", "\t", "\x00"}
+DEFAULT_TLS_CIPHERS = (
+    "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+    "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
+)
+DEFAULT_SECURITY_HEADERS: dict[str, str] = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "SAMEORIGIN",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Strict-Transport-Security": "max-age=31536000",
+}
 
 SERVER_DEFAULTS: dict[str, dict[str, Any]] = {
     "nginx": {
@@ -41,6 +58,9 @@ SERVER_DEFAULTS: dict[str, dict[str, Any]] = {
         "reload_command": "systemctl reload nginx",
         "user": "www-data",
         "filename": "{site}.conf",
+        "client_body_timeout": 60,
+        "client_header_timeout": 60,
+        "send_timeout": 60,
     },
     "apache": {
         "config_dir": "/etc/apache2/sites-available",
@@ -52,6 +72,47 @@ SERVER_DEFAULTS: dict[str, dict[str, Any]] = {
         "modules": ["proxy", "proxy_http", "headers"],
     },
 }
+
+
+def _validate_template_value(value: str, label: str) -> str:
+    """Reject characters that could break out of a generated web server directive.
+
+    Args:
+        value: Value to validate.
+        label: Config key name used in the error message.
+
+    Returns:
+        The validated value.
+
+    Raises:
+        ConfigError: If the value contains whitespace, control, or directive characters.
+    """
+    if not value:
+        raise ConfigError(f"{label} cannot be empty.")
+    if any(character.isspace() or ord(character) < CONTROL_CHAR_LIMIT for character in value):
+        raise ConfigError(f"{label} cannot contain whitespace or control characters.")
+    if any(character in FORBIDDEN_TEMPLATE_CHARS for character in value):
+        raise ConfigError(f"{label} contains characters that are unsafe in web config.")
+    return value
+
+
+def _validate_template_path(value: str, label: str) -> str:
+    """Validate an absolute remote path used in a web server template.
+
+    Args:
+        value: Path to validate.
+        label: Config key name used in the error message.
+
+    Returns:
+        The validated path.
+
+    Raises:
+        ConfigError: If the path is relative or contains unsafe characters.
+    """
+    _validate_template_value(value, label)
+    if not value.startswith("/"):
+        raise ConfigError(f"{label} must be an absolute path: {value!r}")
+    return value
 
 
 def web_server(ctx: Context, override: str | None = None) -> str:
@@ -138,13 +199,88 @@ def _upstream(ctx: Context) -> str:
         elif bind.startswith(("0.0.0.0:", "[::]:", "*:")):
             port = bind.rsplit(":", 1)[1]
             upstream = f"127.0.0.1:{port}"
+            print(
+                "WARNING: service.bind listens on all interfaces. Prefer "
+                "127.0.0.1:<port> so gunicorn is only reachable through the web server."
+            )
         else:
             upstream = bind
     if upstream.startswith(("http://", "https://")):
         raise ConfigError("web.upstream must be host:port, without a scheme.")
-    if ":" not in upstream or any(character.isspace() for character in upstream):
+    match = UPSTREAM_RE.match(upstream)
+    if not match or not 0 < int(match.group(2)) <= 65535:  # noqa: PLR2004
         raise ConfigError(f"Invalid web.upstream {upstream!r}; expected host:port.")
     return upstream
+
+
+def _nginx_rate_limit(ctx: Context, settings: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate optional nginx request-rate limiting settings.
+
+    Args:
+        ctx: Host context.
+        settings: Merged ``web.nginx`` settings.
+
+    Returns:
+        A mapping with ``zone``, ``size``, ``rate``, and ``burst`` or ``None`` when disabled.
+    """
+    raw = settings.get("rate_limit")
+    if not raw:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError("'web.nginx.rate_limit' must be a mapping.")
+    rate = str(raw.get("rate", "10r/s"))
+    if not RATE_RE.match(rate):
+        raise ConfigError("web.nginx.rate_limit.rate must look like 10r/s or 60r/m.")
+    size = str(raw.get("size", "10m"))
+    if not ZONE_SIZE_RE.match(size):
+        raise ConfigError("web.nginx.rate_limit.size must look like 10m.")
+    try:
+        burst = int(raw.get("burst", 20))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError("web.nginx.rate_limit.burst must be an integer.") from exc
+    if burst < 0:
+        raise ConfigError("web.nginx.rate_limit.burst cannot be negative.")
+    site = str(ctx.config.get("web.site_name", ctx.config.app_name))
+    zone = re.sub(r"[^A-Za-z0-9_]", "_", site) + "_limit"
+    return {"zone": zone, "size": size, "rate": rate, "burst": burst}
+
+
+def _security_headers(ctx: Context, ssl_enabled: bool) -> list[dict[str, str]]:
+    """Build response security headers for nginx and Apache.
+
+    ``web.security_headers`` defaults to a safe set of headers. A mapping adds or
+    overrides individual headers, and setting a value to ``false`` or ``null`` removes
+    it. Strict-Transport-Security is only emitted when TLS is enabled.
+
+    Args:
+        ctx: Host context.
+        ssl_enabled: Whether the generated virtual host serves HTTPS.
+
+    Returns:
+        A list of ``{"name": ..., "value": ...}`` mappings.
+    """
+    raw = ctx.config.get("web.security_headers", None)
+    if raw is False:
+        return []
+    headers = dict(DEFAULT_SECURITY_HEADERS)
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ConfigError("'web.security_headers' must be a mapping or false.")
+        for name, value in raw.items():
+            if value is None or value is False or value == "":
+                headers.pop(str(name), None)
+                continue
+            headers[str(name)] = str(value)
+    if not ssl_enabled:
+        headers.pop("Strict-Transport-Security", None)
+    result: list[dict[str, str]] = []
+    for name, value in headers.items():
+        if not HEADER_NAME_RE.match(name):
+            raise ConfigError(f"Invalid security header name: {name!r}")
+        if any(character in value for character in ('"', "\\", "\n", "\r", "\x00")):
+            raise ConfigError(f"Invalid character in security header {name!r}.")
+        result.append({"name": name, "value": value})
+    return result
 
 
 def _local_url(value: Any, default: str) -> str | None:
@@ -160,13 +296,15 @@ def _local_url(value: Any, default: str) -> str | None:
     text = str(value or default)
     if text.startswith(("http://", "https://", "//")):
         return None
+    if any(character.isspace() or ord(character) < CONTROL_CHAR_LIMIT for character in text):
+        raise ConfigError(f"Invalid static/media URL {text!r}: whitespace is not allowed.")
     if not text.startswith("/"):
         text = "/" + text
     if not text.endswith("/"):
         text += "/"
     if text == "/":
         return None
-    return text
+    return _validate_template_value(text, "static/media URL")
 
 
 def acme_webroot(ctx: Context) -> str:
@@ -459,12 +597,78 @@ def _ssl_config(ctx: Context, *, enabled_override: bool | None = None) -> dict[s
                 )
             certificate = certificate or f"/etc/letsencrypt/live/{cert_name}/fullchain.pem"
             certificate_key = certificate_key or f"/etc/letsencrypt/live/{cert_name}/privkey.pem"
-        ssl["certificate"] = str(certificate)
-        ssl["certificate_key"] = str(certificate_key)
-        for label in ("certificate", "certificate_key"):
-            if any(character.isspace() for character in ssl[label]):
-                raise ConfigError(f"web.ssl.{label} cannot contain whitespace.")
+        ssl["certificate"] = _validate_template_path(str(certificate), "web.ssl.certificate")
+        ssl["certificate_key"] = _validate_template_path(
+            str(certificate_key), "web.ssl.certificate_key"
+        )
+    ciphers = str(ssl.get("ciphers", DEFAULT_TLS_CIPHERS))
+    if any(character in ciphers for character in ('"', "'", "\n", "\r", "\x00", ";", "{")):
+        raise ConfigError("web.ssl.ciphers contains invalid characters.")
+    ssl["ciphers"] = ciphers
+    ssl["session_tickets"] = bool(ssl.get("session_tickets", False))
     return ssl
+
+
+def _validated_static_media_roots(
+    static_root: Any, media_root: Any
+) -> tuple[str | None, str | None]:
+    """Validate optional STATIC_ROOT and MEDIA_ROOT paths for web templates.
+
+    Args:
+        static_root: Raw STATIC_ROOT value.
+        media_root: Raw MEDIA_ROOT value.
+
+    Returns:
+        A ``(static_root, media_root)`` tuple of validated paths or ``None``.
+    """
+    static = _validate_template_path(str(static_root), "STATIC_ROOT") if static_root else None
+    media = _validate_template_path(str(media_root), "MEDIA_ROOT") if media_root else None
+    return static, media
+
+
+def _request_limits(
+    ctx: Context, server: str, settings: dict[str, Any]
+) -> tuple[str, dict[str, Any] | None]:
+    """Validate body size and optional nginx rate limiting settings.
+
+    Args:
+        ctx: Host context.
+        server: Selected web server.
+        settings: Merged web server settings.
+
+    Returns:
+        A ``(client_max_body_size, rate_limit)`` tuple.
+    """
+    body_size = str(ctx.config.get("web.client_max_body_size", "25m"))
+    if not BODY_SIZE_RE.match(body_size):
+        raise ConfigError("web.client_max_body_size must look like 25m or 1048576.")
+    rate_limit = _nginx_rate_limit(ctx, settings) if server == "nginx" else None
+    return body_size, rate_limit
+
+
+def _site_timeouts(settings: dict[str, Any]) -> dict[str, int]:
+    """Validate nginx client/send timeout settings.
+
+    Args:
+        settings: Merged nginx server settings.
+
+    Returns:
+        A mapping of validated timeout values in seconds.
+    """
+    result: dict[str, int] = {}
+    for key, default in (
+        ("client_body_timeout", 60),
+        ("client_header_timeout", 60),
+        ("send_timeout", 60),
+    ):
+        try:
+            value = int(settings.get(key, default))
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"web.nginx.{key} must be an integer.") from exc
+        if value <= 0:
+            raise ConfigError(f"web.nginx.{key} must be greater than zero.")
+        result[key] = value
+    return result
 
 
 def build_web_context(
@@ -494,6 +698,7 @@ def build_web_context(
     media_root = web["media_root"] if serve_static else None
     static_url = _local_url(web["static_url"], "/static/")
     media_url = _local_url(web["media_url"], "/media/")
+    static_root, media_root = _validated_static_media_roots(static_root, media_root)
 
     if serve_static:
         for label, root in (("STATIC_ROOT", static_root), ("MEDIA_ROOT", media_root)):
@@ -525,9 +730,19 @@ def build_web_context(
 
     domains = web_domains(ctx)
     ssl = _ssl_config(ctx, enabled_override=ssl_enabled)
+    security_headers = _security_headers(ctx, bool(ssl["enabled"]))
     maintenance_active = maintenance_is_active(ctx) if maintenance is None else maintenance
     _reject_maintenance_bypass_token(ctx)
     allow_ips = _maintenance_allow_ips(ctx)
+    acme_root = _validate_template_path(acme_webroot(ctx), "certificates.webroot")
+    maint_root = _validate_template_path(maintenance_root(ctx), "web.maintenance.root")
+    server_settings = _server_config(ctx, server)
+    client_max_body_size = str(ctx.config.get("web.client_max_body_size", "25m"))
+    if not BODY_SIZE_RE.match(client_max_body_size):
+        raise ConfigError("web.client_max_body_size must look like 25m or 1048576.")
+    rate_limit = _nginx_rate_limit(ctx, server_settings) if server == "nginx" else None
+
+    timeouts = _site_timeouts(server_settings)
     return {
         "app_name": ctx.config.app_name,
         "environment": ctx.config.environment,
@@ -538,13 +753,18 @@ def build_web_context(
         "static_url": static_url,
         "media_root": media_root.rstrip("/") if media_root else None,
         "media_url": media_url,
-        "client_max_body_size": str(ctx.config.get("web.client_max_body_size", "25m")),
+        "client_max_body_size": client_max_body_size,
         "proxy_timeout": int(ctx.config.get("web.proxy_timeout", 60)),
+        "rate_limit": rate_limit,
         "ssl": ssl,
-        "acme_webroot": acme_webroot(ctx),
+        "security_headers": security_headers,
+        "acme_webroot": acme_root,
+        "client_body_timeout": timeouts["client_body_timeout"],
+        "client_header_timeout": timeouts["client_header_timeout"],
+        "send_timeout": timeouts["send_timeout"],
         "maintenance": maintenance_active,
-        "maintenance_file": maintenance_file(ctx),
-        "maintenance_root": maintenance_root(ctx),
+        "maintenance_file": maint_root + "/index.html",
+        "maintenance_root": maint_root,
         "maintenance_allow_ips": allow_ips,
         "maintenance_allow_ip_patterns": [re.escape(ip) for ip in allow_ips],
         "maintenance_var": maintenance_bypass_var(ctx),
@@ -590,6 +810,8 @@ def _config_paths(ctx: Context, server: str) -> tuple[str, str | None, str, str,
     if not APP_NAME_RE.match(site):
         raise ConfigError("web.site_name contains invalid characters.")
     filename = str(settings["filename"]).format(site=site)
+    if not filename or "/" in filename or filename in {".", ".."}:
+        raise ConfigError("web nginx/apache filename must be a plain file name.")
     config_dir = str(settings["config_dir"])
     enabled_dir = settings.get("enabled_dir")
     enabled_dir = str(enabled_dir) if enabled_dir else None
@@ -963,7 +1185,7 @@ def apply_static_acl(ctx: Context, server_override: str | None = None) -> None:
     ancestors: set[str] = set()
     for root in roots:
         current = posixpath.dirname(root)
-        while current.startswith(ctx.paths.home):
+        while current == ctx.paths.home or current.startswith(ctx.paths.home + "/"):
             ancestors.add(current)
             if current == ctx.paths.home:
                 break

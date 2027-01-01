@@ -157,6 +157,74 @@ def _timestamp() -> str:
     return datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
 
 
+def _existing_secret_key(ctx: Context) -> str | None:
+    """Read the escaped ``DJANGO_SECRET_KEY`` value from the remote environment file.
+
+    The value is returned internally only and is never printed or logged.
+
+    Args:
+        ctx: Host context.
+
+    Returns:
+        The escaped value stored between quotes, or ``None`` when it cannot be read.
+    """
+    path = ctx.paths.env_file
+    result = ctx.connection.run(
+        f"sed -n 's/^DJANGO_SECRET_KEY=\"\\(.*\\)\"$/\\1/p' {quote(path)} | tail -n 1",
+        hide=True,
+        warn=True,
+    )
+    if not result.ok:
+        return None
+    value = result.stdout.strip()
+    return value or None
+
+
+def render_env_content(ctx: Context, *, preserve_existing_secret: bool = True) -> str:
+    """Render the remote environment file content.
+
+    Args:
+        ctx: Host context.
+        preserve_existing_secret: Reuse the stored ``DJANGO_SECRET_KEY`` when present.
+
+    Returns:
+        The rendered file content.
+    """
+    env = build_env(ctx)
+    if preserve_existing_secret:
+        existing_secret = _existing_secret_key(ctx)
+        if existing_secret is not None:
+            env["DJANGO_SECRET_KEY"] = existing_secret
+    return render_template("env.j2", env=env)
+
+
+def update_env(ctx: Context, *, quiet: bool = False) -> str:
+    """Re-render the remote environment file while preserving its secret key.
+
+    A backup of the previous file is written next to it with mode ``0600``. If no
+    environment file exists yet, one is created with a new secret key.
+
+    Args:
+        ctx: Host context.
+        quiet: Suppress informational output.
+
+    Returns:
+        The remote environment file path.
+    """
+    path = ctx.paths.env_file
+    if not remote_exists(ctx, path):
+        return ensure_env(ctx, quiet=quiet)
+    backup = f"{path}.bak-{_timestamp()}"
+    ctx.connection.run(f"cp -p {quote(path)} {quote(backup)}", hide=True)
+    ctx.connection.run(f"chmod 600 {quote(backup)}", hide=True)
+    content = render_env_content(ctx)
+    write_private_file(ctx, content, path)
+    if not quiet:
+        count = sum(1 for line in content.splitlines() if "=" in line)
+        print(f"Updated {path} with {count} variables (mode 0600); backup at {backup}")
+    return path
+
+
 def _manage_command(ctx: Context, release: str, args: list[str]) -> str:
     """Build the remote command that runs manage.py with the production environment.
 

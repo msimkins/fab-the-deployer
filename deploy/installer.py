@@ -164,8 +164,28 @@ def _validate_target(target: Path) -> Path:
     return resolved
 
 
+def _reject_symlink(path: Path, label: str) -> None:
+    """Refuse to write through a symbolic link.
+
+    Args:
+        path: Path that is about to be written.
+        label: Human-readable role of the path for the error message.
+
+    Raises:
+        DeployError: If ``path`` is a symbolic link.
+    """
+    if path.is_symlink():
+        raise DeployError(
+            f"Refusing to write {label} through symbolic link: {path}. "
+            "Remove the symlink and rerun the installer."
+        )
+
+
 def _check_conflicts(tool_directory: Path, wrapper: Path, force: bool) -> None:
     """Reject an install that would overwrite files without ``--force``.
+
+    Existing symbolic links at any write target are always rejected so the installer
+    cannot be tricked into modifying files outside the target project.
 
     Args:
         tool_directory: Installed ``.deploy`` directory.
@@ -176,6 +196,13 @@ def _check_conflicts(tool_directory: Path, wrapper: Path, force: bool) -> None:
         raise DeployError(f"{wrapper.parent} exists but is not a directory.")
     if tool_directory.exists() and not tool_directory.is_dir():
         raise DeployError(f"{tool_directory} exists but is not a directory.")
+    _reject_symlink(tool_directory, "the tool directory")
+    _reject_symlink(tool_directory / "deploy", "the deployment package")
+    _reject_symlink(tool_directory / "fabfile.py", "the Fabric entrypoint")
+    _reject_symlink(tool_directory / "pyproject.toml", "the tool manifest")
+    _reject_symlink(tool_directory / ".gitignore", "the tool gitignore")
+    _reject_symlink(wrapper.parent, "the wrapper directory")
+    _reject_symlink(wrapper, "the wrapper")
     if force:
         return
     existing_tool = tool_directory / "deploy"
@@ -316,6 +343,7 @@ def install_deployment(
     wrapper = target / "bin" / "deploy"
     example_config = target / "deploy.example.yaml"
     _check_conflicts(tool_directory, wrapper, force)
+    _reject_symlink(example_config, "the example configuration")
 
     dependencies, added = _merge_dependencies(
         _existing_dependencies(tool_directory / "pyproject.toml")

@@ -12,9 +12,17 @@ from deploy.app import (  # noqa: F401
     ssh,
 )
 from deploy.certificates import (  # noqa: F401
+    certificate_check,
     certificate_install,
     certificate_renew,
     certificate_status,
+)
+from deploy.config_tasks import (  # noqa: F401
+    config_check,
+    config_diff,
+    config_show,
+    config_update,
+    env_rotate_secret,
 )
 from deploy.db import (  # noqa: F401
     db_backup,
@@ -25,6 +33,7 @@ from deploy.db import (  # noqa: F401
     db_query,
     db_restore,
     db_upload,
+    db_verify,
 )
 from deploy.django import (  # noqa: F401
     check_deploy,
@@ -40,6 +49,12 @@ from deploy.django import (  # noqa: F401
     shell,
     showmigrations,
 )
+from deploy.housekeeping import (  # noqa: F401
+    disk_check,
+    logs_prune,
+    releases_size,
+)
+from deploy.security import security_audit  # noqa: F401
 from deploy.service import (  # noqa: F401
     restart,
     service_install,

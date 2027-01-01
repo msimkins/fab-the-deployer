@@ -21,7 +21,7 @@ from .remote import (
     sudo_run,
 )
 from .tasking import deployment_task
-from .web import acme_webroot, reload_web, setup_web, web_domains, web_server
+from .web import _ssl_config, acme_webroot, reload_web, setup_web, web_domains, web_server
 
 CERTBOT_LIVE_RE = re.compile(r"^/etc/letsencrypt/live/([^/]+)/")
 CERT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -413,3 +413,43 @@ def certificate_status(c: Context) -> None:
         )
         if timers.failed:
             print("certbot.timer is not installed; schedule `certificate-renew` manually.")
+
+
+@deployment_task
+def certificate_check(c: Context, warn_days: int = 30) -> None:
+    """Check certificate expiry and print the configured certificate subject."""
+    ctx = load_context(c)
+    ssl = _ssl_config(ctx, enabled_override=True)
+    certificate = str(ssl["certificate"])
+    if not command_exists(ctx, "openssl"):
+        raise DeployError("openssl was not found on the server; install it to check certificates.")
+    inspect = ctx.connection.run(
+        f"openssl x509 -in {quote(certificate)} -noout -subject -enddate -issuer",
+        hide=True,
+        warn=True,
+    )
+    if inspect.failed:
+        raise DeployError(
+            f"Could not read certificate {certificate}. Is it installed and readable by the "
+            f"deploy user?\n{format_result_error(inspect)}"
+        )
+    for line in inspect.stdout.splitlines():
+        print(line.strip())
+    expired = ctx.connection.run(
+        f"openssl x509 -in {quote(certificate)} -noout -checkend 0", hide=True, warn=True
+    )
+    if expired.failed:
+        raise DeployError(f"Certificate {certificate} has expired. Run `certificate-renew`.")
+    seconds = int(warn_days) * 86400
+    expiring = ctx.connection.run(
+        f"openssl x509 -in {quote(certificate)} -noout -checkend {seconds}",
+        hide=True,
+        warn=True,
+    )
+    if expiring.failed:
+        print(
+            f"WARNING: certificate {certificate} expires within {int(warn_days)} days. "
+            "Renew it with `certificate-renew`."
+        )
+    else:
+        print(f"Certificate is valid for at least {int(warn_days)} more days.")

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from deploy import web
 from deploy.config import (
     ENVIRONMENT_ENV_VAR,
     ConfigError,
@@ -186,3 +187,70 @@ def test_explicit_database_config_requires_name(tmp_path: Path) -> None:
     )
     with pytest.raises(Exception, match=r"database\.connection\.name"):
         database_config(SimpleNamespace(config=config))
+
+
+def test_strict_host_keys_default_and_overrides(tmp_path: Path) -> None:
+    config = DeployConfig(
+        data={
+            "hosts": [
+                {"host": "203.0.113.10", "strict_host_keys": False},
+                "deploy@198.51.100.20:22",
+            ],
+            "security": {"strict_host_keys": True},
+        },
+        environment="production",
+        path=tmp_path / "deploy.yaml",
+    )
+    assert config.strict_host_keys_for(SimpleNamespace(host="203.0.113.10")) is False
+    assert config.strict_host_keys_for(SimpleNamespace(host="198.51.100.20")) is True
+
+    default_config = DeployConfig(
+        data={"hosts": ["deploy@example.test"]},
+        environment="production",
+        path=tmp_path / "deploy.yaml",
+    )
+    assert default_config.strict_host_keys_for(SimpleNamespace(host="example.test")) is True
+
+    permissive = DeployConfig(
+        data={"security": {"strict_host_keys": False}},
+        environment="production",
+        path=tmp_path / "deploy.yaml",
+    )
+    assert permissive.strict_host_keys_for(SimpleNamespace(host="example.test")) is False
+
+
+def test_hosts_normalization_removes_strict_flag(tmp_path: Path) -> None:
+    config = DeployConfig(
+        data={"hosts": [{"host": "203.0.113.10", "strict_host_keys": False}]},
+        environment="production",
+        path=tmp_path / "deploy.yaml",
+    )
+    assert config.hosts == [{"host": "203.0.113.10"}]
+
+
+def test_web_validators_reject_injection(tmp_path: Path) -> None:
+    def ctx(data: dict) -> SimpleNamespace:
+        return SimpleNamespace(
+            config=DeployConfig(data=data, environment="production", path=tmp_path / "deploy.yaml")
+        )
+
+    with pytest.raises(ConfigError, match=r"web.upstream"):
+        web._upstream(ctx({"web": {"upstream": "127.0.0.1:8000; include /etc/passwd"}}))
+    with pytest.raises(ConfigError, match="Invalid character"):
+        web._security_headers(ctx({"web": {"security_headers": {"X-A": 'a"b'}}}), False)
+    with pytest.raises(ConfigError, match="static/media URL"):
+        web._local_url("/static/; evil", "/static/")
+    with pytest.raises(ConfigError, match=r"web.ssl.certificate"):
+        web._ssl_config(
+            ctx(
+                {
+                    "web": {
+                        "ssl": {
+                            "enabled": True,
+                            "certificate": "/etc/ssl/a;b.pem",
+                            "certificate_key": "/etc/ssl/a.key",
+                        }
+                    }
+                }
+            )
+        )

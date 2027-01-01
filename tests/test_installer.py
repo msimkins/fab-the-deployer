@@ -89,3 +89,27 @@ def test_dry_run_does_not_write(tmp_path: Path) -> None:
 def test_missing_target_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(DeployError, match="does not exist"):
         install_deployment(tmp_path / "missing", install_deps=False)
+
+
+def test_installer_refuses_symlink_destinations(tmp_path: Path) -> None:
+    target = tmp_path / "project"
+    target.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (target / ".deploy").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(DeployError, match="symbolic link"):
+        install_deployment(target, install_deps=False)
+
+
+def test_installer_refuses_symlink_wrapper(tmp_path: Path) -> None:
+    target = tmp_path / "project"
+    target.mkdir()
+    (target / "bin").mkdir()
+    outside = tmp_path / "outside"
+    outside.write_text("keep", encoding="utf-8")
+    (target / "bin" / "deploy").symlink_to(outside)
+
+    with pytest.raises(DeployError, match="symbolic link"):
+        install_deployment(target, install_deps=False)
+    assert outside.read_text(encoding="utf-8") == "keep"

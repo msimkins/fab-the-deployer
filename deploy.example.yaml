@@ -1,33 +1,67 @@
 # SPDX-License-Identifier: BSD-3-Clause
+# fab-the-deployer configuration.
+#
+# This starter file contains a complete production setup plus a commented-out staging
+# overlay. Values under `default` apply to every environment and are deep-merged with
+# the selected `environments.<name>` block. Pick the environment with DEPLOY_ENV (or
+# default_environment below). Private local overrides belong in deploy.local.yaml,
+# which is ignored by Git and deep-merged over this file.
+#
+# Keystore / secret values can reference local environment variables with ${NAME};
+# they are expanded when the remote .env is generated and are never stored in Git.
+
+# Used when DEPLOY_ENV is not set. Remove it to require an explicit DEPLOY_ENV.
 default_environment: production
 
 default:
   app:
+    # Short name used for directories, the systemd unit, and default site names.
+    # Letters, digits, dots, underscores, and dashes only.
     name: example
+    # Local Django project directory or a .tar.gz source archive, relative to this file
+    # (or pass --source to `deploy`). Must contain manage.py at its root.
     source: ../example
+    # Python interpreter on the server, used to create virtualenvs.
     python: python3
+    # Django settings module exported as DJANGO_SETTINGS_MODULE in the remote .env.
     settings: config.settings.production
+    # WSGI application for gunicorn. Omit to read Django's WSGI_APPLICATION setting.
     wsgi: config.wsgi:application
+    # Primary hostname. Used for the web server, TLS certificate, and health checks.
     domain: example.com
+    # All hostnames served by this app (subject alternative names on the certificate).
+    # Wildcards such as "*.example.com" require DNS-01 certificate validation.
     domains:
       - example.com
       - www.example.com
-      # Multiple names (SANs) are supported. Wildcard names require DNS-01:
-      # - "*.example.com"
+    # Allowed Host header values exported as DJANGO_ALLOWED_HOSTS. Defaults to the
+    # configured domains plus localhost and 127.0.0.1 when omitted.
     allowed_hosts:
       - example.com
       - www.example.com
+    # Django URL prefixes for static and media files, exported as DJANGO_STATIC_URL
+    # and DJANGO_MEDIA_URL.
     static_url: /static/
     media_url: /media/
+    # Dependency manager: auto, pip, uv, poetry, pdm, pipenv, or none.
     package_manager: auto
+    # Absolute remote path to the manager executable (defaults to the manager name).
     package_manager_path: null
+    # Install development dependency groups (ignored for pip requirements files).
     include_dev_dependencies: false
+    # Extra uv dependency groups passed as --extra.
     extras: []
+    # Requirements file used by the pip manager, relative to the release root.
     requirements: requirements.txt
+    # Path to manage.py inside the release.
     manage_py: manage.py
+    # Run collectstatic during deploy.
     collectstatic: true
+    # Pass --clear to collectstatic during deploy.
     collectstatic_clear: false
+    # Extra manage.py commands run after collectstatic (for example ["compress"]).
     asset_commands: []
+    # Additional local paths/globs excluded from the uploaded release archive.
     exclude:
       - .vscode
       - .idea
@@ -35,84 +69,152 @@ default:
       - "*.tar.gz"
       - docs
       - .docs-build
+    # Environment variables written to shared/.env (mode 0600). Values can use ${NAME}
+    # to pull secrets from your local environment. DJANGO_SECRET_KEY,
+    # DJANGO_ALLOWED_HOSTS, DJANGO_STATIC_ROOT, DJANGO_MEDIA_ROOT, DJANGO_STATIC_URL,
+    # DJANGO_MEDIA_URL, and DJANGO_SETTINGS_MODULE are generated automatically and can
+    # be overridden here.
     env:
       DJANGO_DEBUG: "false"
+      # DATABASE_URL: "${DATABASE_URL}"
   paths:
+    # Remote application root, relative to the deploy user's home directory. {app} and
+    # {env} are replaced with the app name and environment name.
     base: apps/{app}
   releases:
+    # Number of releases kept by `deploy` (the active release is always preserved).
     keep: 5
   service:
+    # systemd user unit name. Defaults to app.name.
     name: example
+    # gunicorn listen address. Keep it on loopback so only the web server reaches it.
     bind: 127.0.0.1:8000
+    # Worker process count and threads per worker (threads > 1 uses gthread).
     workers: 3
     threads: 2
+    # Request timeout, graceful shutdown timeout, and keep-alive seconds.
     timeout: 60
     graceful_timeout: 30
     keepalive: 5
+    # Recycle workers after this many requests (jitter spreads restarts).
     max_requests: 1000
     max_requests_jitter: 100
+    # gunicorn log level: debug, info, warning, error, or critical.
     log_level: info
+    # Seconds systemd waits before restarting a crashed service.
     restart_sec: 5
+    # Enable systemd user lingering so the service starts at boot.
     linger: true
+    # Requirement installed when gunicorn is missing from the application environment.
     gunicorn: "gunicorn>=22"
   healthcheck:
+    # Run a loopback HTTP check after deploy and restart.
     enabled: true
+    # URL path requested from gunicorn.
     path: /
+    # Host header used for the request (defaults to the first configured domain).
     host: null
+    # TCP port (defaults to the port in service.bind).
     port: null
+    # Retry count, per-attempt timeout in seconds, and delay between attempts.
     attempts: 5
     timeout: 5
     delay: 2
   web:
+    # Web server: nginx or apache.
     server: nginx
+    # Site file base name (without .conf). Defaults to app.name.
     site_name: example
+    # Override the loopback host:port proxied by the web server.
     upstream: null
+    # Web server OS user granted ACL access to static/media and maintenance files.
     user: www-data
+    # Serve STATIC_ROOT and MEDIA_ROOT directly from the web server.
     serve_static: true
+    # Maximum request body size accepted by nginx (nginx syntax, e.g. 25m).
     client_max_body_size: 25m
+    # Web server proxy read timeout in seconds.
     proxy_timeout: 60
+    # Test and reload the web server after installing its site file.
     manage_service: true
+    # Response security headers added to every site. Override individual headers here;
+    # set a value to null or false to remove it. Strict-Transport-Security is only
+    # emitted when web.ssl.enabled is true.
+    security_headers:
+      X-Content-Type-Options: nosniff
+      X-Frame-Options: SAMEORIGIN
+      Referrer-Policy: strict-origin-when-cross-origin
+      Strict-Transport-Security: "max-age=31536000"
     ssl:
+      # Serve HTTPS and keep TLS enabled on later web-setup/deploy runs.
       enabled: false
+      # Certificate paths. Omit to derive them from /etc/letsencrypt/live/<cert_name>/.
       certificate: /etc/letsencrypt/live/example.com/fullchain.pem
       certificate_key: /etc/letsencrypt/live/example.com/privkey.pem
+      # Redirect HTTP requests to HTTPS.
       redirect_http: true
+      # OpenSSL cipher list for TLS 1.2. Adjust only if you have specific compliance
+      # requirements; TLS 1.3 ciphers are controlled by OpenSSL defaults.
+      ciphers: "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
+      # Re-enable TLS session tickets only when required by your clients.
+      session_tickets: false
     maintenance:
+      # Heading and body text for the built-in maintenance page.
       title: We'll be back soon
       message: The site is temporarily unavailable for maintenance. Please try again shortly.
+      # Remote directory holding the maintenance page (index.html). Relative paths are
+      # resolved from the deploy user's home directory.
       root: apps/example/shared/maintenance
+      # IPs/CIDRs allowed to bypass maintenance mode. Add your own address or use
+      # `maintenance-enable-bypass` to add the current SSH client IP temporarily.
       allow_ips:
         - 203.0.113.10
     nginx:
+      # Debian/Ubuntu layout. For RHEL use config_dir: /etc/nginx/conf.d and
+      # enabled_dir: null.
       config_dir: /etc/nginx/sites-available
       enabled_dir: /etc/nginx/sites-enabled
       test_command: nginx -t
       reload_command: systemctl reload nginx
       filename: "{site}.conf"
+      # Slowloris/timeout protection (seconds) applied in each server block.
+      client_body_timeout: 60
+      client_header_timeout: 60
+      send_timeout: 60
+      # Optional per-IP request rate limiting for the proxied application location.
+      # Uncomment to enable:
+      # rate_limit:
+      #   rate: 10r/s
+      #   burst: 20
+      #   size: 10m
     apache:
+      # Debian/Ubuntu layout. Enable modules manually on RHEL-style systems.
       config_dir: /etc/apache2/sites-available
       enabled_dir: /etc/apache2/sites-enabled
       test_command: apache2ctl configtest
       reload_command: systemctl reload apache2
       filename: "{site}.conf"
+      # Apache modules the site needs (rewrite and ssl are added automatically when
+      # maintenance mode or HTTPS is enabled).
       modules:
         - proxy
         - proxy_http
         - headers
   certificates:
+    # certbot executable name or absolute path.
     certbot: certbot
-    # auto prefers the nginx plugin when nginx is the web server (or apache
-    # for Apache) if that certbot plugin is installed, uses dns for wildcard
-    # SANs, and otherwise falls back to webroot. Explicit examples:
-    #   authenticator: nginx
-    #   authenticator: apache
-    #   authenticator: webroot
-    #   authenticator: dns
+    # auto prefers the nginx/apache plugin when available, uses dns for wildcard
+    # names, and otherwise falls back to webroot. Explicit: nginx, apache, webroot, dns.
     authenticator: auto
+    # ACME account email used by `certificate-install`.
     email: admin@example.com
+    # Use the Let's Encrypt staging environment (for testing issuance).
     staging: false
+    # HTTP-01 challenge document root.
     webroot: /var/www/example/acme-challenge
+    # Certificate lineage name. Defaults to the first non-wildcard domain.
     cert_name: example.com
+    # Extra arguments appended to `certbot certonly`.
     install_args: ""
     # DNS-01 challenge settings (required for wildcard certificates).
     dns:
@@ -120,11 +222,17 @@ default:
       credentials: /etc/letsencrypt/cloudflare.ini
       propagation_seconds: 30
       args: ""
+    # Extra arguments appended to `certbot renew`.
     renew_args: --non-interactive
+    # Run certbot through sudo.
     use_sudo: true
+    # Test and reload the web server after a successful renewal.
     reload_web: true
   database:
+    # Django DATABASES alias used for backup/restore/query tasks.
     alias: default
+    # Explicit connection used instead of auto-detecting from Django settings (useful
+    # for disaster recovery). ${NAME} values are expanded from your local environment.
     # connection:
     #   engine: postgres
     #   name: example
@@ -132,20 +240,70 @@ default:
     #   password: "${DB_PASSWORD}"
     #   host: 127.0.0.1
     #   port: 5432
+    # Backups retained after db-backup.
     backup_keep: 14
+    # Database client executables (names or absolute paths).
     pg_dump: pg_dump
     pg_restore: pg_restore
     psql: psql
     mysqldump: mysqldump
     mysql: mysql
   privileges:
+    # Allow narrowly scoped sudo escalation for web server configs, certbot, and
+    # systemd lingering. Set false to print the exact commands instead.
     allow_sudo: true
+    # Local environment variable that supplies a sudo password when required.
     sudo_password_env: DEPLOY_SUDO_PASSWORD
+  security:
+    # Reject SSH hosts whose keys are not present in ~/.ssh/known_hosts. Set false only
+    # for trusted first-time hosts; a host entry can override this with
+    # strict_host_keys: false.
+    strict_host_keys: true
 
 environments:
   production:
+    # Replace with your production host(s). A host may also be a Fabric connection
+    # string such as deploy@203.0.113.10:22.
     hosts:
       - host: 203.0.113.10
         user: deploy
         port: 22
         identity: ~/.ssh/deploy_ed25519
+        # Verify ~/.ssh/known_hosts (default from security.strict_host_keys).
+        strict_host_keys: true
+
+  # Copy this block to add a staging environment, then run commands with
+  # DEPLOY_ENV=staging. It uses a separate directory because paths.base includes {env}
+  # if you set it that way; override settings/domains and disable production TLS.
+  # staging:
+  #   hosts:
+  #     - host: 198.51.100.20
+  #       user: deploy
+  #       port: 22
+  #       identity: ~/.ssh/deploy_ed25519
+  #   paths:
+  #     base: apps/{app}/{env}
+  #   app:
+  #     settings: config.settings.staging
+  #     domain: staging.example.com
+  #     domains:
+  #       - staging.example.com
+  #     allowed_hosts:
+  #       - staging.example.com
+  #     env:
+  #       DJANGO_DEBUG: "true"
+  #       # DATABASE_URL: "${STAGING_DATABASE_URL}"
+  #   service:
+  #     workers: 2
+  #     name: example-staging
+  #   web:
+  #     site_name: example-staging
+  #     maintenance:
+  #       allow_ips: []
+  #   certificates:
+  #     staging: true
+  #     email: admin@example.com
+  #     cert_name: staging.example.com
+  #     webroot: /var/www/example-staging/acme-challenge
+  #   database:
+  #     backup_keep: 7
